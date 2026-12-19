@@ -43,12 +43,16 @@ class SpeechSynthesizer:
     Attributes:
         SAMPLE_RATE: Audio sample rate (24000 Hz)
         DEFAULT_VOICE: Default voice name
-        MAX_PHONEME_LENGTH: Maximum allowed phoneme sequence length
+        MAX_PHONEME_LENGTH: Longest phoneme run synthesized in one model call
     """
 
     MODEL_PATH: Path = resource_path("models/TTS/kokoro-v1.0.fp16.onnx")
     DEFAULT_VOICE: str = "af_alloy"
-    MAX_PHONEME_LENGTH: int = 510
+    # The voice files hold one style row per input length, 0 to 509, and the
+    # row is picked by length, so 510 phonemes would index past the end.
+    MAX_PHONEME_LENGTH: int = 509
+    # Where a longer run is cut, best first: a sentence end, a clause break, a word boundary.
+    BREAK_MARKS: tuple[str, ...] = (".", "!", "?", ";", ":", ",", " ")
     SAMPLE_RATE: int = 24000
 
     def __init__(self, model_path: Path = MODEL_PATH, voice: str = DEFAULT_VOICE) -> None:
@@ -84,7 +88,8 @@ class SpeechSynthesizer:
         Convert input text to synthesized speech audio.
 
         Converts the input text to phonemes using the internal phonemizer, then generates audio from those phonemes.
-        The result is returned as a NumPy array of 32-bit floating point audio samples.
+        The result is returned as a NumPy array of 32-bit floating point audio samples. Text longer than the model
+        takes in one call is synthesized in pieces, split at punctuation where possible, and joined.
 
         Parameters:
             text (str): The text to be converted to speech
@@ -93,9 +98,33 @@ class SpeechSynthesizer:
             NDArray[np.float32]: An array of audio samples representing the synthesized speech
         """
         phonemes = self.phonemizer.convert_to_phonemes([text], "en_us")
-        phoneme_ids = self._phonemes_to_ids(phonemes[0])
-        audio = self._synthesize_ids_to_audio(phoneme_ids)
-        return np.array(audio, dtype=np.float32)
+        chunks = [
+            self._synthesize_ids_to_audio(self._phonemes_to_ids(piece))
+            for piece in self._split_phonemes(phonemes[0])
+        ]
+        return np.concatenate(chunks).astype(np.float32)
+
+    @classmethod
+    def _split_phonemes(cls, phonemes: str) -> list[str]:
+        """
+        Split a phoneme string into pieces of at most MAX_PHONEME_LENGTH.
+
+        Each cut is at the last break mark that fits, so the joins fall where a speaker would pause. A run
+        with no break in it is cut at the limit.
+        """
+        pieces: list[str] = []
+        remaining = phonemes
+        while len(remaining) > cls.MAX_PHONEME_LENGTH:
+            window = remaining[: cls.MAX_PHONEME_LENGTH]
+            cut = max(window.rfind(mark) for mark in cls.BREAK_MARKS)
+            if cut <= 0:
+                cut = cls.MAX_PHONEME_LENGTH - 1
+            pieces.append(remaining[: cut + 1].strip())
+            remaining = remaining[cut + 1 :].lstrip()
+        if not pieces:
+            return [phonemes]
+        pieces.append(remaining.rstrip())
+        return [piece for piece in pieces if piece]
 
     @staticmethod
     def _get_vocab() -> dict[str, int]:
@@ -124,7 +153,7 @@ class SpeechSynthesizer:
             ValueError: If the phoneme string exceeds the maximum length
         """
         if len(phonemes) > self.MAX_PHONEME_LENGTH:
-            raise ValueError(f"text is too long, must be less than {self.MAX_PHONEME_LENGTH} phonemes")
+            raise ValueError(f"text is too long, must be at most {self.MAX_PHONEME_LENGTH} phonemes")
         return [i for i in map(self.vocab.get, phonemes) if i is not None]
 
     def _synthesize_ids_to_audio(self, ids: list[int]) -> NDArray[np.float32]:
